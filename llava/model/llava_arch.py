@@ -146,21 +146,94 @@ class LlavaMetaForCausalLM(ABC):
         self, input_ids, position_ids, attention_mask, past_key_values, labels,
         images, image_sizes=None
     ):
+        """
+        ============================================================================
+        核心功能: 将图像特征嵌入到文本序列中，替换 <image> token
+
+        输入:
+            input_ids: 文本token IDs, shape: [batch, seq_len]
+            attention_mask: 注意力mask
+            labels: 训练标签
+            images: 图像tensor
+
+        处理流程:
+            1. 编码图像 -> 图像特征 (CLIP + Projector)
+            2. 处理图像特征 (flat / spatial / anyres)
+            3. 找到 <image> token位置，用图像特征替换
+            4. 构造新的输入embeddings和labels
+
+        输出:
+            inputs_embeds: 包含图像特征的embeddings
+            labels: 图像部分设为IGNORE_INDEX
+        ============================================================================
+        
+        核心功能：将 <image> token 替换为图像的 embedding，使 LLM 能够处理多模态输入。
+
+        处理流程（7步）
+
+        1. 检查输入：没有图像则直接返回
+        2. 图像编码：CLIP + Projector 将图像转为特征
+        3. 图像特征处理：支持 flat / spatial / anyres 多种融合方式
+        4. 标签预处理：处理 None 值
+        5. 去 padding：根据 attention_mask 去除填充
+        6. 核心替换：找到 <image> token 位置，用图像特征替换
+        7. 统一 padding：将不同长度的序列 pad 到相同长度
+
+        简单示例
+
+        输入:  [你好, <image>, 这是什么]
+                + 一张猫的图片
+
+        处理:  <image> -> 576个图像特征向量
+
+        输出:  [你好_embed, 猫特征1, 猫特征2, ..., 猫特征576, 什么_embed]
+                标签:  [IGNORE,  IGNORE,   IGNORE,   ..., IGNORE,    什么]
+                                            ↑
+                                    图像部分不预测，设为-100
+
+        代码中的关键变量：
+        - IMAGE_TOKEN_INDEX = -200：表示 <image> token 的特殊 ID
+        - IGNORE_INDEX = -100：表示不参与 loss 计算的 label
+        """
         vision_tower = self.get_vision_tower()
+
+        # 如果没有vision tower / 没有图像 / 只有单个token，直接返回原输入
         if vision_tower is None or images is None or input_ids.shape[1] == 1:
             return input_ids, position_ids, attention_mask, past_key_values, None, labels
 
-        if type(images) is list or images.ndim == 5:
+        # =========================================================================
+        # 图像编码部分
+        # 支持两种情况:
+        #   1. AnyRes多尺度图像 (images.ndim == 5 或 list)
+        #   2. 普通单尺度图像 (images.ndim == 4)
+        # =========================================================================
+
+        # ---------- AnyRes多尺度图像处理 ----------
+        if type(images) is list or images.ndim == 5: # 此条件下的特征提取对应于高分辨率的图像特征提取。
+            # 1. 标准化: 确保每个图像都是4D tensor
             if type(images) is list:
+                # list中的图像可能是3D (C,H,W)，需要unsqueeze成4D
                 images = [x.unsqueeze(0) if x.ndim == 3 else x for x in images]
+
+            # 2. 拼接所有图像到一个batch进行批量编码 (更高效)
             concat_images = torch.cat([image for image in images], dim=0)
+
+            # 3. 编码: CLIP ViT + Projector -> 图像特征
             image_features = self.encode_images(concat_images)
+
+            # 4. 拆分回每个图像 (因为不同图像的patch数量可能不同)
             split_sizes = [image.shape[0] for image in images]
             image_features = torch.split(image_features, split_sizes, dim=0)
+
+            # ---------- 处理不同的图像特征融合方式 ----------
             mm_patch_merge_type = getattr(self.config, 'mm_patch_merge_type', 'flat')
             image_aspect_ratio = getattr(self.config, 'image_aspect_ratio', 'square')
+
             if mm_patch_merge_type == 'flat':
+                # 简单flatten: 每个图像的所有patch展平
+                # image_features: [num_patches, hidden] -> [num_patches * hidden]
                 image_features = [x.flatten(0, 1) for x in image_features]
+
             elif mm_patch_merge_type.startswith('spatial'):
                 new_image_features = []
                 for image_idx, image_feature in enumerate(image_features):
@@ -198,7 +271,9 @@ class LlavaMetaForCausalLM(ABC):
                 image_features = new_image_features
             else:
                 raise ValueError(f"Unexpected mm_patch_merge_type: {self.config.mm_patch_merge_type}")
+        # ---------- 普通单尺度图像处理 ----------
         else:
+            # 直接编码
             image_features = self.encode_images(images)
 
         # TODO: image start / end is not implemented here to support pretraining.
@@ -209,6 +284,9 @@ class LlavaMetaForCausalLM(ABC):
         # it is a headache to deal with None all the time.
         # But it is not ideal, and if you have a better idea,
         # please open an issue / submit a PR, thanks.
+        # =========================================================================
+        # 标签预处理: 处理None的情况，创建默认值
+        # =========================================================================
         _labels = labels
         _position_ids = position_ids
         _attention_mask = attention_mask
@@ -222,72 +300,214 @@ class LlavaMetaForCausalLM(ABC):
             labels = torch.full_like(input_ids, IGNORE_INDEX)
 
         # remove the padding using attention_mask -- FIXME
+        # =========================================================================
+        # 去除padding: 只保留实际有内容的token (根据attention_mask)
+        # =========================================================================
         _input_ids = input_ids
-        input_ids = [cur_input_ids[cur_attention_mask] for cur_input_ids, cur_attention_mask in zip(input_ids, attention_mask)]
-        labels = [cur_labels[cur_attention_mask] for cur_labels, cur_attention_mask in zip(labels, attention_mask)]
+        input_ids = [cur_input_ids[cur_attention_mask]
+                     for cur_input_ids, cur_attention_mask in zip(input_ids, attention_mask)]
+        labels = [cur_labels[cur_attention_mask]
+                  for cur_labels, cur_attention_mask in zip(labels, attention_mask)]
 
-        new_input_embeds = []
-        new_labels = []
-        cur_image_idx = 0
+        # =========================================================================
+        # 核心步骤: 将图像特征插入到文本序列中
+        # 遍历batch中的每个样本，找到<image> token，用图像特征替换
+        # =========================================================================
+
+        new_input_embeds = []  # 存储每个样本最终的embeddings
+        new_labels = []        # 存储每个样本最终的labels
+        cur_image_idx = 0     # 当前处理到第几个图像
+
         for batch_idx, cur_input_ids in enumerate(input_ids):
+            """
+            处理单个样本:
+            输入: cur_input_ids = [Hello, <image>, world]
+            输出: cur_input_embeds = [Hello_embed, image_feature, world_embed]
+            """
+
+            # 统计该样本中有多少个 <image> token
             num_images = (cur_input_ids == IMAGE_TOKEN_INDEX).sum()
+
+            # ---------- 没有图像的样本 ----------
             if num_images == 0:
+                # 纯文本样本，直接embedding
                 cur_image_features = image_features[cur_image_idx]
                 cur_input_embeds_1 = self.get_model().embed_tokens(cur_input_ids)
+                # 用空图像特征拼接 (保持格式一致)
                 cur_input_embeds = torch.cat([cur_input_embeds_1, cur_image_features[0:0]], dim=0)
                 new_input_embeds.append(cur_input_embeds)
                 new_labels.append(labels[batch_idx])
                 cur_image_idx += 1
                 continue
 
+            # ---------- 有图像的样本 ----------
+            """
+            假设输入: <image> hello world                                                                                                                          
+                                                                                                                                                         
+            第一步：找 <image> 位置                                                                                                                                
+                                                                                                                                                                    
+            image_token_indices = [-1] + torch.where(cur_input_ids == IMAGE_TOKEN_INDEX)[0].tolist() + [cur_input_ids.shape[0]]                                    
+                                                                                                                                                                    
+            - <image> 在 index 0 位置                                                                                                                              
+            - 结果: image_token_indices = [-1, 0, seq_len]                                                                                                         
+                                                                                                                                                                    
+            第二步：按 <image> 分割文本                                                                                                                            
+                                                                                                                                                                    
+            for i in range(len(image_token_indices) - 1):                                                                                                          
+                start = image_token_indices[i] + 1                                                                                                                 
+                end = image_token_indices[i + 1]                                                                                                                   
+                cur_input_ids_noim.append(cur_input_ids[start:end])                                                                                                
+                                                                                                                                                                    
+            ┌─────┬────────┬─────────┬──────────────────────────────────────────┐                                                                                  
+            │  i  │ start  │   end   │                 分割结果                 │                                                                                  
+            ├─────┼────────┼─────────┼──────────────────────────────────────────┤                                                                                  
+            │ 0   │ -1+1=0 │ 0       │ cur_input_ids[0:0] = 空                  │                                                                                  
+            ├─────┼────────┼─────────┼──────────────────────────────────────────┤                                                                                  
+            │ 1   │ 0+1=1  │ seq_len │ cur_input_ids[1:seq_len] = "hello world" │                                                                                  
+            └─────┴────────┴─────────┴──────────────────────────────────────────┘
+
+            - cur_input_ids_noim = [[], "hello world"]
+
+            第三步：循环拼接                                                                                                                                       
+                                                                                        
+            for i in range(num_images + 1):  # num_images = 1                     
+                cur_new_input_embeds.append(cur_input_embeds_no_im[i])  # 先加文本
+                if i < num_images:  # i < 1
+                    cur_new_input_embeds.append(cur_image_features)     # 后加图像
+
+            ┌─────┬──────────────────┬─────────────────────┐
+            │  i  │       操作       │        结果         │
+            ├─────┼──────────────────┼─────────────────────┤
+            │ 0   │ 加空 + 加图像    │ [img, ...]          │
+            ├─────┼──────────────────┼─────────────────────┤
+            │ 1   │ 加 "hello world" │ [img, hello, world] │
+            └─────┴──────────────────┴─────────────────────┘
+
+            最终输出
+
+            [img_features, hello_emb, world_emb]
+            """
+
+            # 1. 找到所有<image> token的位置
+            # image_token_indices: [-1, pos1, pos2, ..., seq_len]
             image_token_indices = [-1] + torch.where(cur_input_ids == IMAGE_TOKEN_INDEX)[0].tolist() + [cur_input_ids.shape[0]]
+
+            # 2. 按<image> token分割文本
+            # 例如: [Hello, <img>, world, <img>, !] -> [Hello], [world], [!]
             cur_input_ids_noim = []
             cur_labels = labels[batch_idx]
             cur_labels_noim = []
+
             for i in range(len(image_token_indices) - 1):
-                cur_input_ids_noim.append(cur_input_ids[image_token_indices[i]+1:image_token_indices[i+1]])
-                cur_labels_noim.append(cur_labels[image_token_indices[i]+1:image_token_indices[i+1]])
+                start = image_token_indices[i] + 1 # 0,  pos1+1, pos2+1, ...
+                end = image_token_indices[i + 1] # pos1, pos2,   pos3,   ...
+                cur_input_ids_noim.append(cur_input_ids[start:end]) # text1, text2, ...
+                cur_labels_noim.append(cur_labels[start:end])
+
+            # 3. 对文本进行embedding
             split_sizes = [x.shape[0] for x in cur_labels_noim]
             cur_input_embeds = self.get_model().embed_tokens(torch.cat(cur_input_ids_noim))
             cur_input_embeds_no_im = torch.split(cur_input_embeds, split_sizes, dim=0)
+
+            # 4. 交替拼接: 文本embedding + 图像embedding + 文本embedding + ...
             cur_new_input_embeds = []
             cur_new_labels = []
 
-            for i in range(num_images + 1):
+            for i in range(num_images + 1): # i 的范围是 [0, num_images]
+                # 1. 先添加当前文本段
                 cur_new_input_embeds.append(cur_input_embeds_no_im[i])
                 cur_new_labels.append(cur_labels_noim[i])
+
+                # 2. 如果不是最后一个文本段，添加图像特征
                 if i < num_images:
                     cur_image_features = image_features[cur_image_idx]
                     cur_image_idx += 1
-                    cur_new_input_embeds.append(cur_image_features)
-                    cur_new_labels.append(torch.full((cur_image_features.shape[0],), IGNORE_INDEX, device=cur_labels.device, dtype=cur_labels.dtype))
 
+                    # 添加图像特征
+                    cur_new_input_embeds.append(cur_image_features)
+
+                    # 图像部分的label设为IGNORE_INDEX (不需要预测图像)
+                    cur_new_labels.append(torch.full(
+                        (cur_image_features.shape[0],),
+                        IGNORE_INDEX,
+                        device=cur_labels.device,
+                        dtype=cur_labels.dtype
+                    ))
+            """
+            假设输入是 hello <image> world：                                                                                                                       
+            - num_images = 1（有1个 <image> token）                                                                                                                
+            - 文本被分割成 ['hello', 'world'] 两个片段                                                                                                             
+            - cur_input_embeds_no_im = [hello_emb, world_emb]                                                                                                      
+                                                                                                                                                                    
+            循环过程：                                                                                                                                             
+                                                                                                                                                                    
+            ┌─────┬────────────────┬───────────────────────┬──────────────────────────────────────┐                                                                
+            │  i  │ i < num_images │         操作          │                 结果                 │                                                                
+            ├─────┼────────────────┼───────────────────────┼──────────────────────────────────────┤                                                                
+            │ 0   │ 0 < 1 = True   │ 添加 hello + 添加图像  │ [hello_emb, img_features]            │                                                                
+            ├─────┼────────────────┼───────────────────────┼──────────────────────────────────────┤                                                                
+            │ 1   │ 1 < 1 = False  │ 添加 world            │ [hello_emb, img_features, world_emb] │                                                                
+            └─────┴────────────────┴───────────────────────┴──────────────────────────────────────┘                                                                
+                                                                                                                                                                    
+            最终结果：[hello_emb, img_features, world_emb] 
+
+            
+            假设输入: <image> hello world
+            - <image> 位置: index 0
+            - 分割后: ["", "hello world"] (开头是空字符串)
+
+            循环过程
+
+            ┌─────┬────────────────┬───────────────────┬──────────────────────────────────────────┐
+            │  i  │ i < num_images │       操作        │                   结果                   │
+            ├─────┼────────────────┼───────────────────┼──────────────────────────────────────────┤
+            │ 0   │ 0 < 1 = True   │ 添加空 + 添加图像  │ [空, img_features]                       │
+            ├─────┼────────────────┼───────────────────┼──────────────────────────────────────────┤
+            │ 1   │ 1 < 1 = False  │ 添加 hello world  │ [空, img_features, hello_emb, world_emb] │
+            └─────┴────────────────┴───────────────────┴──────────────────────────────────────────┘
+
+            最终输出
+
+            [img_features, hello_emb, world_emb]
+            """
+
+            # 5. 移动到正确的设备
             cur_new_input_embeds = [x.to(self.device) for x in cur_new_input_embeds]
 
+            # 6. 拼接所有部分
             cur_new_input_embeds = torch.cat(cur_new_input_embeds)
             cur_new_labels = torch.cat(cur_new_labels)
 
             new_input_embeds.append(cur_new_input_embeds)
             new_labels.append(cur_new_labels)
 
-        # Truncate sequences to max length as image embeddings can make the sequence longer
+        # =========================================================================
+        # 截断和Padding: 统一到相同长度
+        # 因为图像特征可能很长，需要统一到相同长度进行batch处理
+        # =========================================================================
+
         tokenizer_model_max_length = getattr(self.config, 'tokenizer_model_max_length', None)
         if tokenizer_model_max_length is not None:
             new_input_embeds = [x[:tokenizer_model_max_length] for x in new_input_embeds]
             new_labels = [x[:tokenizer_model_max_length] for x in new_labels]
 
-        # Combine them
+        # 找出最长序列
         max_len = max(x.shape[0] for x in new_input_embeds)
         batch_size = len(new_input_embeds)
 
+        # 创建padding后的tensor
         new_input_embeds_padded = []
         new_labels_padded = torch.full((batch_size, max_len), IGNORE_INDEX, dtype=new_labels[0].dtype, device=new_labels[0].device)
         attention_mask = torch.zeros((batch_size, max_len), dtype=attention_mask.dtype, device=attention_mask.device)
         position_ids = torch.zeros((batch_size, max_len), dtype=position_ids.dtype, device=position_ids.device)
 
+        # 填充每个样本
         for i, (cur_new_embed, cur_new_labels) in enumerate(zip(new_input_embeds, new_labels)):
             cur_len = cur_new_embed.shape[0]
+
+            # 判断padding方向 (left或right)
             if getattr(self.config, 'tokenizer_padding_side', 'right') == "left":
+                # left padding
                 new_input_embeds_padded.append(torch.cat((
                     torch.zeros((max_len - cur_len, cur_new_embed.shape[1]), dtype=cur_new_embed.dtype, device=cur_new_embed.device),
                     cur_new_embed
@@ -297,6 +517,7 @@ class LlavaMetaForCausalLM(ABC):
                     attention_mask[i, -cur_len:] = True
                     position_ids[i, -cur_len:] = torch.arange(0, cur_len, dtype=position_ids.dtype, device=position_ids.device)
             else:
+                # right padding (默认)
                 new_input_embeds_padded.append(torch.cat((
                     cur_new_embed,
                     torch.zeros((max_len - cur_len, cur_new_embed.shape[1]), dtype=cur_new_embed.dtype, device=cur_new_embed.device)
@@ -306,8 +527,12 @@ class LlavaMetaForCausalLM(ABC):
                     attention_mask[i, :cur_len] = True
                     position_ids[i, :cur_len] = torch.arange(0, cur_len, dtype=position_ids.dtype, device=position_ids.device)
 
+        # 堆叠成batch
         new_input_embeds = torch.stack(new_input_embeds_padded, dim=0)
 
+        # =========================================================================
+        # 返回结果
+        # =========================================================================
         if _labels is None:
             new_labels = None
         else:
@@ -321,6 +546,7 @@ class LlavaMetaForCausalLM(ABC):
         if _position_ids is None:
             position_ids = None
 
+        # 返回: input_ids(废弃), position_ids, attention_mask, past_key_values, inputs_embeds, labels
         return None, position_ids, attention_mask, past_key_values, new_input_embeds, new_labels
 
     def initialize_vision_tokenizer(self, model_args, tokenizer):

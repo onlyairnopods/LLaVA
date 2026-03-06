@@ -67,8 +67,13 @@ def eval_model(args):
         if model.config.mm_use_im_start_end:
             qs = image_token_se + "\n" + qs
         else:
+            # query 拼接 image 占位符
+            # 'What are the things I should be cautious about when I visit here?'
+            # ->
+            # '<image>\nWhat are the things I should be cautious about when I visit here?'
             qs = DEFAULT_IMAGE_TOKEN + "\n" + qs
 
+    # 获取对话模板并拼接成 prompt
     if "llama-2" in model_name.lower():
         conv_mode = "llava_llama_2"
     elif "mistral" in model_name.lower():
@@ -96,6 +101,7 @@ def eval_model(args):
     conv.append_message(conv.roles[1], None)
     prompt = conv.get_prompt()
 
+    # 加载图片并处理图片
     image_files = image_parser(args)
     images = load_images(image_files)
     image_sizes = [x.size for x in images]

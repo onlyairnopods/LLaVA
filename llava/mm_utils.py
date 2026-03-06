@@ -26,15 +26,15 @@ def select_best_resolution(original_size, possible_resolutions):
     min_wasted_resolution = float('inf')
 
     for width, height in possible_resolutions:
-        scale = min(width / original_width, height / original_height)
+        scale = min(width / original_width, height / original_height) # 对每个分辨率，计算当前图片大小resize到该分辨率的缩放系数，缩放系数由更短的边决定。
         downscaled_width, downscaled_height = int(original_width * scale), int(original_height * scale)
         effective_resolution = min(downscaled_width * downscaled_height, original_width * original_height)
-        wasted_resolution = (width * height) - effective_resolution
+        wasted_resolution = (width * height) - effective_resolution # 计算当前预定义分辨率减去原图缩放后的像素数量，得到被浪费的像素数
 
         if effective_resolution > max_effective_resolution or (effective_resolution == max_effective_resolution and wasted_resolution < min_wasted_resolution):
             max_effective_resolution = effective_resolution
             min_wasted_resolution = wasted_resolution
-            best_fit = (width, height)
+            best_fit = (width, height) # 从所有与定义的分辨率中，选择像素数浪费最少预定义分辨率
 
     return best_fit
 
@@ -132,14 +132,14 @@ def process_anyres_image(image, processor, grid_pinpoints):
         possible_resolutions = grid_pinpoints
     else:
         possible_resolutions = ast.literal_eval(grid_pinpoints)
-    best_resolution = select_best_resolution(image.size, possible_resolutions)
-    image_padded = resize_and_pad_image(image, best_resolution)
+    best_resolution = select_best_resolution(image.size, possible_resolutions) # 从预定义的grid resolution中去挑选最合适的分辨率
+    image_padded = resize_and_pad_image(image, best_resolution) # 挑选得到最合适的resize分辨率后进行resize&pad
 
-    patches = divide_to_patches(image_padded, processor.crop_size['height'])
+    patches = divide_to_patches(image_padded, processor.crop_size['height']) # 将图片按照vision encoder预训练分辨率分割成若干个patch
 
     image_original_resize = image.resize((processor.size['shortest_edge'], processor.size['shortest_edge']))
 
-    image_patches = [image_original_resize] + patches
+    image_patches = [image_original_resize] + patches # 和直接resize高分辨率图片组合成该样本对应的image list，此时image的输入不再是单个tensor，而是多个tensor在新的堆叠。
     image_patches = [processor.preprocess(image_patch, return_tensors='pt')['pixel_values'][0]
                      for image_patch in image_patches]
     return torch.stack(image_patches, dim=0)

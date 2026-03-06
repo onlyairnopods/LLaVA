@@ -689,7 +689,7 @@ class LazySupervisedDataset(Dataset):
             length_list.append(cur_len)
         return length_list
 
-    def __getitem__(self, i) -> Dict[str, torch.Tensor]:
+    def __getitem__(self, i) -> Dict[str, torch.Tensor] # (含有三个keys，分别为input_ids、labels、image matrix):
         sources = self.list_data_dict[i]
         if isinstance(i, int):
             sources = [sources]
@@ -712,8 +712,8 @@ class LazySupervisedDataset(Dataset):
                         result = Image.new(pil_img.mode, (height, height), background_color)
                         result.paste(pil_img, ((height - width) // 2, 0))
                         return result
-                image = expand2square(image, tuple(int(x*255) for x in processor.image_mean))
-                image = processor.preprocess(image, return_tensors='pt')['pixel_values'][0]
+                image = expand2square(image, tuple(int(x*255) for x in processor.image_mean)) # 将图片按照更长边pad成正方形, pad的值为每个channel预处理操作对应的mean
+                image = processor.preprocess(image, return_tensors='pt')['pixel_values'][0] # 利用的是vision encoder对应的图像预处理操作，包括resize，center_crop，然后normalize。resize会到CLIP ViT预训练的图像分辨率大小如224。此处会进行normalize，使得之前pad位置的值变成0。
             else:
                 image = processor.preprocess(image, return_tensors='pt')['pixel_values'][0]
             sources = preprocess_multimodal(
@@ -735,7 +735,7 @@ class LazySupervisedDataset(Dataset):
         elif self.data_args.is_multimodal:
             # image does not exist in the data, but the model is multimodal
             crop_size = self.data_args.image_processor.crop_size
-            data_dict['image'] = torch.zeros(3, crop_size['height'], crop_size['width'])
+            data_dict['image'] = torch.zeros(3, crop_size['height'], crop_size['width']) # 用一个全 0 图像假装作为输入图像
         return data_dict
 
 
@@ -746,6 +746,7 @@ class DataCollatorForSupervisedDataset(object):
     tokenizer: transformers.PreTrainedTokenizer
 
     def __call__(self, instances: Sequence[Dict]) -> Dict[str, torch.Tensor]:
+        # 按照key将单独样本的各个类型的输入数据取出来打成batch
         input_ids, labels = tuple([instance[key] for instance in instances]
                                   for key in ("input_ids", "labels"))
         input_ids = torch.nn.utils.rnn.pad_sequence(
@@ -824,6 +825,7 @@ def train(attn_implementation=None):
                 **bnb_model_from_pretrained_args
             )
         else:
+            # 此时实例化的 LlavaLlamaForCausalLM model中不会含有vision_tower和vision_projector
             model = LlavaLlamaForCausalLM.from_pretrained(
                 model_args.model_name_or_path,
                 cache_dir=training_args.cache_dir,
@@ -907,6 +909,7 @@ def train(attn_implementation=None):
         else:
             conversation_lib.default_conversation = conversation_lib.conv_templates["vicuna_v1"]
 
+    # 利用initialize_vision_modules()完成视觉部分的创建
     if model_args.vision_tower is not None:
         model.get_model().initialize_vision_modules(
             model_args=model_args,
